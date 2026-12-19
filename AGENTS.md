@@ -1141,7 +1141,18 @@ Seven things about it are easy to break.
   dropped, the way `askId` does it for the dialog. It was the cursor once,
   and that could not do it: the ask made after a filter change usually names
   the same row as the one it replaced, so the old term's answer passed for
-  the new one's and the real answer was then dropped.
+  the new one's and the real answer was then dropped. A row that will not
+  read is passed over, unlike a store that will not read, below: the cursor
+  goes past it, and the terminal is told once a run by `passed_over`, which
+  names the row and the line that raised and which a replay uses too. A
+  read that stopped at such a row would stop at it on every scroll and
+  every reconnect, and one that let it raise stopped the collector, which
+  is what a tab back from the background used to do. Three things make a
+  row reach that guard at all: the store hands `record_json` back as bytes,
+  since read as text one byte that is not UTF-8 failed the whole query
+  inside SQLite; `stored_record` refuses `NaN` and `Infinity`, which decode
+  and draw and then break the page's `JSON.parse` for the whole event; and
+  the guard covers the decode, the filter and the draw alike.
 - **The cursor is forgotten whenever `keep` takes rows from the top, and
   whenever the filter changes.** A cursor is only right while the page's
   oldest row is the one the walk was continued from, and only under the term
@@ -1152,11 +1163,11 @@ Seven things about it are easy to break.
   ask starts from what is actually there. `filterTook` does the same on a
   change of term, drops the ask in flight, whose answer was made under the
   old one, and takes the start line off the page, since the new term's older
-  rows would otherwise go on above it; `clearTable` does both. A store that could not be read
-  answers with `failed` rather than an empty answer, because an empty answer
-  with `more` false is the start of the history and the page would write
-  the line saying so on an I/O error; the cursor stays and the next scroll
-  asks again.
+  rows would otherwise go on above it; `clearTable` does both. A store that
+  could not be read answers with `failed` rather than an empty answer,
+  because an empty answer with `more` false is the start of the history and
+  the page would write the line saying so on an I/O error; the cursor stays
+  and the next scroll asks again.
 - **While the reader is up in the history, the newest rows go, not the
   oldest.** The bound is the same `MAX_ROWS`; what changes is which end
   `keep` takes from. With Follow off the oldest rows are the ones being read,
