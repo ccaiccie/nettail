@@ -15,6 +15,14 @@ stays the one place a key means anything, `detail.report` is called where the
 tally is safe to read, and the flow store is read where its connection was
 opened.
 
+A search of the stored flows is the one amendment to that. Its request thread
+reads the store, through a read-only connection it opens for that one search
+and closes after it, because a walk that may take seconds would otherwise
+hold the receive loop for as long. It still reads nothing the collector has
+counted, prints nothing, and decides nothing about what a row looks like: the
+records it found go to the receive thread on a queue, and the rows come back
+drawn.
+
 Nothing here prints, either, and that rule is stricter than it sounds.
 `sticky.py` and `statusbar.py` manage a scroll region on the terminal, and a
 line written from another thread lands inside it and corrupts both. That is why
@@ -50,14 +58,17 @@ are not optional.
 - **An `Origin` check on every route a browser posts to**, refusing a request
   that names an origin other than this one. The one from `--web-url` is the
   only origin it takes that may say https, and only exactly as given.
-- **Eight routes and no ninth.** The page, the stream, the flags font, the
+- **Ten routes and no eleventh.** The page, the stream, the flags font, the
   control route, the one that answers a question about a flow, the one that
   sets a tab's filter, the one that looks back through stored flows for a
-  tab scrolling up, and `ping`, which answers with a status and nothing else
-  so that a page whose stream was refused can tell a collector restarting
-  from one that no longer knows its token. No directory listing, no file
-  handler, nothing that turns part of a request into a path on disk. The page
-  and the font are read once at startup and live in memory.
+  tab scrolling up, the search page and the one it searches them with, and
+  `ping`, which answers with a status and nothing else so that a page whose
+  stream was refused can tell a collector restarting from one that no
+  longer knows its token. No directory listing, no file handler, nothing
+  that turns part of a request into a path on disk. The two pages and the
+  font are read once at startup and live in memory. The one path a search
+  opens is the flow store's, which the collector was started with and no
+  request can name.
 - **A cap on connected browsers.** Each stream holds a thread for as long as
   the tab is open, so the count is bounded rather than left to whoever is
   opening tabs. That cap covers the stream only, which is why there is also
@@ -67,6 +78,7 @@ are not optional.
 
 import argparse
 import base64
+import datetime
 import hashlib
 import hmac
 import ipaddress
@@ -77,10 +89,14 @@ import re
 import secrets
 import select
 import socket
+import sqlite3
 import threading
 import time
+from collections import namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+from . import search
 
 # Echoes the collector's own 2055, which is the whole argument for it: somebody
 # who remembers the port flows arrive on can guess the port they are served on.
@@ -154,6 +170,60 @@ HISTORY_SCAN = RESTORE_MAX
 # scroll up is refused and tried again by the page.
 LOOKUP_QUEUE_MAX = 3 * MAX_CLIENTS
 
+# How many stored flows one search answer carries. The figure `HISTORY_ROWS`
+# is, for the reason it is: it is what the receive thread draws, and drawing
+# it holds that loop for milliseconds.
+SEARCH_ROWS = 500
+
+# Seconds a search may walk the store before it stops and says how far it
+# got. The walk runs on the request thread and looks at the clock between
+# rows, so this bounds how long one browser holds the search slot, and the
+# answer it then gives carries a cursor to keep searching from.
+SEARCH_BUDGET = 5.0
+
+# Seconds a request thread waits for the receive loop to draw the rows it
+# found. That loop comes round at least four times a second on a silent
+# network, so a loop that has not come round in this long is a collector on
+# its way down, and the browser is told so rather than kept waiting.
+SEARCH_WAIT = 5.0
+
+# Searches allowed to wait for the receive loop. Only one runs at a time, so
+# one place is for it and the other is for a search whose request thread gave
+# up waiting before the loop came round to it, which the loop then skips.
+SEARCH_QUEUE_MAX = 2
+
+# The most a stored flow's ingest id may be, which is the most SQLite stores
+# in an integer column. A cursor naming a larger one is not a cursor this
+# collector gave, and binding it raises OverflowError, which is not an
+# `sqlite3.Error` and would escape the handler.
+INGEST_ID_MAX = 2 ** 63 - 1
+
+# The latest time a cursor may name: 2 January 3000 UTC. Converting a time to
+# the local clock raises inside `datetime` on Windows a little past the year
+# 3000, and before 1970, so a cursor's times are held to a range every
+# platform converts, and checked before anything converts them.
+#
+# A day past the year rather than the year's end, because the bound a first
+# page resolved comes back in its cursor, and a To box is read in local time.
+# Its last minute, 2999-12-31T23:59, is after 1 January 3000 UTC anywhere west
+# of UTC, by up to twelve hours, and a To is read as the end of its minute, so
+# the latest bound a box resolves to is just under 32503723200. Held to the
+# year's end, the first page took it and its continue was refused. A day on
+# is clear of every zone and still well inside what Windows converts.
+CURSOR_TIME_MAX = 32503766400
+
+# The words a search is answered with when it cannot be. The page shows them
+# as they are and writes none of its own.
+NOT_A_SEARCH = "that is not a search this collector takes"
+NOT_AN_ADDRESS = "an address is one IPv4 or IPv6 address"
+NOT_A_PORT = "a port is a whole number from 0 to 65535"
+NOT_AN_ORDER = "an order is newest or oldest"
+NOT_OUR_CURSOR = "that is not a cursor this collector gave"
+NOT_A_TIME = "a time is written YYYY-MM-DDTHH:MM"
+SEARCH_BUSY = "Another search is running. Try again in a moment."
+SEARCH_UNREADABLE = "The flow history could not be read."
+SEARCH_LATE = "The collector did not answer in time."
+
 # How often the details dialog asks the collector for its figures again, in
 # seconds, and 0 for not at all. Five is short enough that a dialog left open
 # on a live conversation is watching it rather than reading a snapshot, and
@@ -192,17 +262,38 @@ WEB_ENDPOINT_WIDTH = 96
 
 PAGE_FILE = "web.html"
 
-# The flags font, and the one thing this interface serves that is not the page.
+# The second page, which searches the stored flows. Served only where there is
+# a store to search, and loaded at startup whether or not there is one, so
+# that a wheel built without it stops every run with --web rather than only
+# the runs somebody happens to search from.
+SEARCH_PAGE_FILE = "search.html"
+
+# What every page shares, kept once and spliced into each when it is loaded.
+# The live page and the search page draw rows with the same colour converter,
+# the same base style and the same flags font, and two copies of those would
+# be two things to keep in step with nothing failing when they drifted. A
+# page names where each goes with a marker inside its own inline block, so
+# it is still served as one file with one style and one script, and the
+# content security policy is hashed from the assembled text, which is the
+# text a browser is handed.
+SHARED_STYLE_FILE = "web-shared.css"
+SHARED_SCRIPT_FILE = "web-shared.js"
+SHARED_STYLE_MARK = "/*@shared-style@*/"
+SHARED_SCRIPT_MARK = "/*@shared-script@*/"
+_MARKS = re.compile(re.escape(SHARED_STYLE_MARK) + "|"
+                    + re.escape(SHARED_SCRIPT_MARK))
+
+# The flags font, and the one file this interface serves that is not a page.
 #
-# The page is otherwise a single file on purpose, and this is the exception it
-# is worth making. A country flag is two regional indicator letters and no
-# monospace font has a glyph for the pair, so the browser falls back to
-# whatever emoji font the machine has: Windows has none that draws a flag, by
-# a decision that has held for a decade, so Chrome and Edge there draw the two
-# letters in boxes and nothing about the page could change it. Shipping 78 KB
-# of colour vector flags is what makes the browser view show the same thing on
-# every machine, which is the whole point of it being a mirror of the terminal
-# rather than a second display with its own ideas.
+# Each page is otherwise served as a single file on purpose, and this is the
+# exception it is worth making. A country flag is two regional indicator
+# letters and no monospace font has a glyph for the pair, so the browser falls
+# back to whatever emoji font the machine has: Windows has none that draws a
+# flag, by a decision that has held for a decade, so Chrome and Edge there
+# draw the two letters in boxes and nothing about the page could change it.
+# Shipping 78 KB of colour vector flags is what makes the browser view show
+# the same thing on every machine, which is the whole point of it being a
+# mirror of the terminal rather than a second display with its own ideas.
 #
 # `flags-licence` beside it says where the font came from and under what
 # terms, and has to stay in the wheel with it: the artwork is CC BY 4.0, which
@@ -222,18 +313,43 @@ FONT_CACHE = "public, max-age=31536000, immutable"
 _INLINE = re.compile(r"<(script|style)\b[^>]*>(.*?)</\1>", re.S | re.I)
 
 
-def load_page():
-    """The page itself, read once from the package.
+def splice(page, style, script, name="the page"):
+    """`page` with the shared style and script put where its markers are.
 
-    Read at startup rather than per request, so that no part of a request ever
-    turns into a path on disk. A missing file is worth saying something about
-    rather than serving an error to a browser: it means the wheel was built
-    without the data file listed, which is a packaging mistake and looks like
-    nothing else.
+    Each marker has to be there exactly once. A missing one is a page served
+    without the converter, and a doubled one a page with two of it, and in
+    either case the browser says nothing, so both are refused here, at
+    startup, where somebody will see it. The markers are counted in the page
+    before anything goes in, and replaced in one pass with a function, so that
+    neither what the shared files contain nor the backslashes all through the
+    converter's pattern are ever read as anything but text. `name` is what
+    the refusal calls the page, since there is more than one to be wrong.
     """
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), PAGE_FILE)
+    for mark in (SHARED_STYLE_MARK, SHARED_SCRIPT_MARK):
+        if page.count(mark) != 1:
+            raise ValueError("%s holds %s %d times rather than once"
+                             % (name, mark, page.count(mark)))
+    shared = {SHARED_STYLE_MARK: style, SHARED_SCRIPT_MARK: script}
+    return _MARKS.sub(lambda match: shared[match.group(0)], page)
+
+
+def _packaged(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     with open(path, "r", encoding="utf-8") as handle:
         return handle.read()
+
+
+def load_page(name=PAGE_FILE):
+    """A page, read once from the package with the shared code spliced in.
+
+    Read at startup rather than per request, so that no part of a request ever
+    turns into a path on disk. A missing file, the page or either shared one,
+    is worth saying something about rather than serving an error to a
+    browser: it means the wheel was built without the data file listed, which
+    is a packaging mistake and looks like nothing else.
+    """
+    return splice(_packaged(name), _packaged(SHARED_STYLE_FILE),
+                  _packaged(SHARED_SCRIPT_FILE), name=name)
 
 
 def load_font():
@@ -860,6 +976,171 @@ def _whole(value):
             and 0 <= value <= MAX_ASK)
 
 
+# One search as the request thread validated it: the query the walk runs, the
+# position to carry on after, what the receive thread needs to count on, which
+# is how many rows were shown before and the day of the last of them, and the
+# timeframe to write back into the boxes: the From it resolved to, and the To
+# only when one was typed.
+SearchAsk = namedtuple("SearchAsk", "query after shown day from_text to_text")
+
+SEARCH_FIELDS = frozenset(("src", "dst", "port", "from", "to", "last", "order",
+                           "cursor"))
+CURSOR_FIELDS = frozenset(("at", "shown", "day", "lo", "hi"))
+
+# A day as the receive thread writes one into a cursor. Matched before
+# `date.fromisoformat` is asked, which also takes `20261217` and week dates,
+# and in ascii digits, which `\d` alone does not mean.
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _when(value):
+    """Whether this is a time a cursor may carry.
+
+    Either kind of number, since a browser writes `1000.0` back as `1000`,
+    but never a bool. Compared and nothing else: the comparison is false for
+    a NaN, for either infinity and for an integer too large for a float,
+    where `math.isfinite` or `float` would raise on the last.
+    """
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= CURSOR_TIME_MAX)
+
+
+def _ingest_id(value):
+    """Whether this is a count or an ingest id: whole, and one SQLite holds."""
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value <= INGEST_ID_MAX)
+
+
+def _address(value):
+    """An address as the store spells it, or None when none was given.
+
+    None is a field left out or sent as null. An empty string is not an
+    address and is refused like any other text that is not one.
+
+    Stripped, because an address pasted from somewhere else arrives with
+    spaces round it, and written back out through `ipaddress`, which gives
+    the spelling netflume decodes into, so that `2001:DB8::0001` finds what
+    was stored as `2001:db8::1`. A string is insisted on first, since
+    `ip_address` takes a number as well and would read 5 as `0.0.0.5`.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(NOT_AN_ADDRESS)
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        raise ValueError(NOT_AN_ADDRESS) from None
+
+
+def _cursor(cursor):
+    """The position, count, day and bounds a cursor carries, or ValueError.
+
+    The cursor is the collector's own and the page hands it back unread, so
+    anything not in the shape the receive thread writes is refused whole.
+    Every number is held to its range before anything uses it, because each
+    of them, unbounded, raises somewhere further on rather than being
+    refused: in `datetime` on Windows for a time, at the SQLite bind for an
+    ingest id. An exception that escapes a handler is swallowed and the
+    browser sees a dropped connection with no sentence.
+    """
+    if not isinstance(cursor, dict) or set(cursor) != CURSOR_FIELDS:
+        raise ValueError(NOT_OUR_CURSOR)
+    at, shown, day = cursor["at"], cursor["shown"], cursor["day"]
+    lo, hi = cursor["lo"], cursor["hi"]
+    if not (isinstance(at, list) and len(at) == 2 and _when(at[0])
+            and _ingest_id(at[1])):
+        raise ValueError(NOT_OUR_CURSOR)
+    if not (_ingest_id(shown) and _when(lo) and _when(hi) and lo <= hi):
+        raise ValueError(NOT_OUR_CURSOR)
+    if day is not None:
+        if not isinstance(day, str) or not _DAY.fullmatch(day):
+            raise ValueError(NOT_OUR_CURSOR)
+        try:
+            datetime.date.fromisoformat(day)
+        except ValueError:
+            raise ValueError(NOT_OUR_CURSOR) from None
+    return (search.Position(float(at[0]), at[1]), shown, day, float(lo),
+            float(hi))
+
+
+def search_request(payload, now):
+    """A posted search as a `SearchAsk`, or ValueError with a sentence to show.
+
+    Every field is optional, and null is the same as absent. Without a cursor
+    the timeframe is resolved here, against `now`, and the bounds it resolved
+    to go into the answer's cursor through the receive thread. With one the
+    bounds are the cursor's and a From, a To or a span beside it is refused:
+    a continue runs over the bounds its first page resolved, so that a "last
+    hour" does not slide between pages. The To written back for the boxes is
+    None unless this request typed one, whatever bound the search ran to.
+    """
+    if not isinstance(payload, dict) or set(payload) - SEARCH_FIELDS:
+        raise ValueError(NOT_A_SEARCH)
+    src = _address(payload.get("src"))
+    dst = _address(payload.get("dst"))
+    port = payload.get("port")
+    # Tested with `is not None` and `_whole`, which refuses a bool: port 0 is
+    # a port, and `true` is not one.
+    if port is not None and not (_whole(port) and port <= 65535):
+        raise ValueError(NOT_A_PORT)
+    order = payload.get("order")
+    if order is None:
+        order = "newest"
+    if order not in ("newest", "oldest"):
+        raise ValueError(NOT_AN_ORDER)
+    frm, to, last = payload.get("from"), payload.get("to"), payload.get("last")
+    cursor = payload.get("cursor")
+    if cursor is not None:
+        if frm is not None or to is not None or last is not None:
+            raise ValueError(NOT_OUR_CURSOR)
+        after, shown, day, lo, hi = _cursor(cursor)
+    else:
+        # A span longer than the clock has run reaches back before 1970,
+        # where the boxes cannot write a time, and one too large for a float
+        # raises before it reaches anything. Both ask for every stored flow,
+        # so both are cut to a span that starts before the first one could
+        # have arrived, and the lower bound becomes the beginning.
+        if (isinstance(last, int) and not isinstance(last, bool)
+                and last > now):
+            last = int(now) + 1
+        lo, hi = search.timeframe(frm, to, last, now)
+        lo = max(lo, 0.0)
+        after, shown, day = None, 0, None
+    try:
+        from_text = None if lo == 0.0 else search.box_text(lo)
+        # Only a To that was typed goes back into its box. An empty To is
+        # now, so leaving it empty is the truth, and the page opens on a
+        # preset: a To written back from that answer filled the box from
+        # the first second, and every later search from the boxes stopped
+        # at the minute the page opened. A continue posts no To, so it
+        # writes none back either.
+        to_text = None if to is None else search.box_text(hi)
+    except (OverflowError, OSError, ValueError):
+        # Every bound has been held to a range the platform converts by now,
+        # so this is the backstop for one that slipped by, which is answered
+        # in words rather than with a connection dropped.
+        raise ValueError(NOT_OUR_CURSOR if cursor is not None
+                         else NOT_A_TIME) from None
+    query = search.Query(src, dst, port, lo, hi, order == "newest")
+    return SearchAsk(query, after, shown, day, from_text, to_text)
+
+
+class SearchJob:
+    """One search's records on their way to the receive thread to be drawn.
+
+    `reply` is where the drawn answer comes back, with room for exactly one.
+    `abandoned` is set by a request thread that stopped waiting, so that a
+    loop arriving late skips the job rather than drawing rows nobody reads.
+    """
+
+    def __init__(self, ask, result):
+        self.ask = ask
+        self.result = result
+        self.reply = queue.Queue(maxsize=1)
+        self.abandoned = threading.Event()
+
+
 def new_token():
     """A fresh path token. Urlsafe, because it goes in a URL."""
     return secrets.token_urlsafe(24)
@@ -871,13 +1152,13 @@ def _frame(event, payload):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """Eight routes and nothing else.
+    """Ten routes and nothing else.
 
     The page, the stream, the flags font, one key press, one question about a
-    flow, one tab's filter, one ask for older stored flows, and a ping that
-    says whether this collector would take a stream. Matched exactly
-    rather than by prefix, so a path this does not name is a 404 and never a
-    file on disk.
+    flow, one tab's filter, one ask for older stored flows, the search page,
+    one search of the stored flows, and a ping that says whether this collector
+    would take a stream. Matched exactly rather than by prefix, so a path this
+    does not name is a 404 and never a file on disk.
     """
 
     # Named so that a response says as little about what is running as it can.
@@ -1004,22 +1285,30 @@ class _Handler(BaseHTTPRequestHandler):
         if route is None:
             return
         if route == "":
-            self._page()
+            self._page(self.site.page, self.site.policy)
         elif route == "events":
             self._stream()
         elif route == "ping":
             self._ping()
         elif route == FONT_FILE:
             self._font()
+        elif route == "search":
+            # In the words the search route uses, since a page that could
+            # search nothing would be a page of refusals.
+            if not self.site.search_enabled:
+                self._refuse(404, "this collector keeps no flow history")
+                return
+            self._page(self.site.search_page, self.site.search_policy)
         else:
             self._refuse(404, "not found")
 
-    def _page(self):
-        body = self.site.page.encode("utf-8")
+    def _page(self, page, policy):
+        """A page with its own policy, and the same headers whichever it is."""
+        body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", self.site.policy)
+        self.send_header("Content-Security-Policy", policy)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
@@ -1169,6 +1458,7 @@ class _Handler(BaseHTTPRequestHandler):
         greeting["filter_max"] = FILTER_MAX
         greeting["restore_max"] = RESTORE_MAX if self.site.store_enabled else 0
         greeting["history_rows"] = HISTORY_ROWS if self.site.store_enabled else 0
+        greeting["search"] = bool(self.site.search_enabled)
         self._send(_frame("hello", greeting))
         idle_since = time.time()
         while True:
@@ -1255,7 +1545,7 @@ class _Handler(BaseHTTPRequestHandler):
         route = self._checked()
         if route is None:
             return
-        if route not in ("key", "detail", "filter", "history"):
+        if route not in ("key", "detail", "filter", "history", "search"):
             self._refuse(404, "not found")
             return
 
@@ -1276,6 +1566,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._filter(raw)
         elif route == "history":
             self._history(raw)
+        elif route == "search":
+            self._search(raw)
         else:
             self._key(raw)
 
@@ -1468,6 +1760,128 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._queued()
 
+    def _search(self, raw):
+        """One search of the stored flows, answered with what it found.
+
+        The one route that answers with its result rather than with
+        `{"queued":true}`. Every other answer arrives on the stream, and the
+        search page has no stream: it has no table to keep live, and a fifth
+        tab holding one open would be refused by the watcher cap for nothing.
+        So this thread waits for its rows, which it may only do because the
+        wait is bounded and only one search runs at a time.
+
+        The walk runs here, on a read-only connection `search.run` opens for
+        this search alone, which is the one amendment to what a request
+        thread may do. What a row looks like is still decided on the receive
+        thread: the records go there on `searches`, the loop draws them, and
+        this thread writes out what comes back. Allowed under --web-readonly,
+        since reading what was stored changes nothing the collector is doing.
+        """
+        site = self.site
+        if not site.search_enabled:
+            self._refuse(404, "this collector keeps no flow history")
+            return
+        # One clock reading for the whole answer, so that the timeframe a
+        # "last hour" resolves to and the zone said beside it agree.
+        now = time.time()
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            # Answered as a body that is not a search, in the same json the
+            # other refusals here are, so the page has its sentence and its
+            # table head whatever it sent.
+            payload = None
+        try:
+            ask = search_request(payload, now)
+        except ValueError as exc:
+            self._search_answer(400, {"error": str(exc)}, now)
+            return
+        # Taken without waiting, and outside the `try` below, so that a
+        # search refused for being second never releases the first's slot.
+        if not site.search_slot.acquire(blocking=False):
+            self._search_answer(503, {"error": SEARCH_BUSY}, now)
+            return
+        # Held until the answer is written, and given back in a `finally`
+        # that covers the writing too: a browser that has gone away makes
+        # the write raise, and the slot must not go with it.
+        try:
+            self._search_held(ask, now)
+        finally:
+            site.search_slot.release()
+
+    def _search_held(self, ask, now):
+        """The part of a search that runs with the slot held."""
+        site = self.site
+        try:
+            result = search.run(site.store_path, ask.query, after=ask.after,
+                                limit=SEARCH_ROWS, budget=SEARCH_BUDGET)
+        except (sqlite3.Error, ValueError, TypeError, RecursionError):
+            # A store that is missing, locked or not a store at all, and a
+            # stored record that will not parse, parses as something that is
+            # not a record, or is nested deeper than json will follow, which
+            # it refuses with a RecursionError rather than a ValueError. Each
+            # is a failure to say, never an empty result, which would tell
+            # the reader there was nothing to find, and never an exception
+            # let out, which the browser sees as a dropped connection.
+            self._search_answer(500, {"error": SEARCH_UNREADABLE}, now)
+            return
+        job = SearchJob(ask, result)
+        try:
+            site.searches.put_nowait(job)
+        except queue.Full:
+            # Only reached with a job given up on still waiting, and a
+            # second will not fit beside the one running; to the reader that
+            # is another search in the way.
+            self._search_answer(503, {"error": SEARCH_BUSY}, now)
+            return
+        try:
+            reply = job.reply.get(timeout=SEARCH_WAIT)
+        except queue.Empty:
+            job.abandoned.set()
+            self._search_answer(503, {"error": SEARCH_LATE}, now)
+            return
+        if "error" in reply:
+            # The receive loop could not draw what it was handed. That is a
+            # stored record it could not make a row of, so it is the store
+            # that could not be read, and said in the words that say so.
+            self._search_answer(500, {"error": reply["error"]}, now)
+            return
+        answer = dict(reply)
+        answer["from"] = ask.from_text
+        answer["to"] = ask.to_text
+        self._search_answer(200, answer, now)
+
+    def _search_answer(self, code, answer, now):
+        """Every answer past the door, refusals and results alike.
+
+        Each one carries the columns and the zone, because the search page has
+        no greeting to learn them from: a page that opened into a refusal
+        still has a table head and words beside its timeframe. The door is
+        answered by `_refuse` in plain text and carries neither: the 404 a
+        wrong token or Host gets, the Origin's 403, the 400 for a body whose
+        length is missing, unreadable or too large, and the 404 of a collector
+        with the store off, which has no search to describe. The page shows
+        those in the words they came in. A refusal closes the connection, as
+        `_refuse` does, and a result is not kept, since the store it describes
+        is changing.
+        """
+        answer = dict(answer)
+        answer["columns"] = list(self.site.columns)
+        answer["zone"] = search.zone_text(now)
+        body = json.dumps(answer, default=str).encode("utf-8")
+        refused = code != 200
+        if refused:
+            self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        if refused:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _queued(self):
         """The one answer the control routes give: it was accepted.
 
@@ -1562,9 +1976,24 @@ class WebInterface:
 
     def __init__(self, bus, keys, allowed, bind="127.0.0.1",
                  port=DEFAULT_WEB_PORT, token=None, readonly=False,
-                 hosts=(), asks=None, lookups=None, public=None):
+                 hosts=(), asks=None, lookups=None, public=None,
+                 searches=None, store_path=None, columns=()):
         self.bus = bus
         self.keys = keys
+        # Where a search's records wait for the receive loop to draw them,
+        # and the store the search walks. Both or neither: the route answers
+        # 404 without either, as the history route does without a store,
+        # and a server stood up with neither, which is every caller that
+        # does not search, is exactly what it was before. `columns` is what
+        # every search answer carries in place of a greeting.
+        self.searches = searches
+        self.store_path = store_path
+        self.search_enabled = searches is not None and store_path is not None
+        self.columns = columns
+        # One search at a time, from any browser. ThreadingHTTPServer starts
+        # a thread per connection and caps nothing, and this is what stops
+        # readers piling up on the file.
+        self.search_slot = threading.Lock()
         # Where a browser's questions about a flow wait for the receive loop,
         # which is the only thread that may read what the collector has
         # counted. One is made here when a caller has none, so that a server
@@ -1623,6 +2052,11 @@ class WebInterface:
         self.page = load_page()
         self.font = load_font()
         self.policy = content_policy(self.page)
+        # Each page has a policy of its own, because each names the hashes of
+        # its own inline blocks and a policy naming both would let either
+        # page run the other's script.
+        self.search_page = load_page(SEARCH_PAGE_FILE)
+        self.search_policy = content_policy(self.search_page)
         self.watching = set()
         # Every thread answering a connection, streams included, so that
         # `stop` can wait for the requests still in flight when it is called.

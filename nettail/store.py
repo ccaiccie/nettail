@@ -1,11 +1,15 @@
 """Durable flow history on the local machine.
 
 One row per shown flow, written as it arrives, with enough indexed facts to
-answer the replay a tab back from the background gets and the older rows a tab
-scrolling up asks for, without freezing any browser shape into the database.
-The collector is the one writer and the receive loop is where that writing
-happens, so this module owns the file, the schema and the retention pass and
-answers ordinary Python methods rather than exposing SQL around the program.
+answer the replay a tab back from the background gets, the older rows a tab
+scrolling up asks for and a search by address, port and time, without
+freezing any browser shape into the database. The collector is the one writer
+and the receive loop is where that writing happens, so this module owns the
+file, the schema and the retention pass and answers ordinary Python methods
+rather than exposing SQL around the program. The one reader that does not go
+through it is `search.py`, which walks the file on a request thread through a
+read-only connection of its own, since this module's connection belongs to
+the receive thread.
 """
 
 import argparse
@@ -16,6 +20,8 @@ import os
 import sqlite3
 import sys
 import time
+
+from netflume import flow_endpoints
 
 SCHEMA_VERSION = 1
 DB_NAME = "flows.sqlite3"
@@ -198,6 +204,12 @@ class FlowStore:
     def write(self, record):
         """Append one shown flow to durable history."""
         self._next_id += 1
+        # The indexed columns hold the address the row draws, not the raw
+        # field: a flow with only post-NAT addresses has none under
+        # `src_addr`, and the row, the filter and the tally all ask
+        # `flow_endpoints`. `record_json` still carries the record as it
+        # arrived.
+        src, dst = flow_endpoints(record)
         self._db.execute(
             """
             INSERT INTO flows (
@@ -212,8 +224,8 @@ class FlowStore:
                 float(record["_timestamp"]),
                 str(record["_exporter"]),
                 int(record["_version"]),
-                record.get("src_addr"),
-                record.get("dst_addr"),
+                src,
+                dst,
                 record.get("src_port"),
                 record.get("dst_port"),
                 record.get("proto"),

@@ -127,12 +127,23 @@ jobs:
           assert data.exists(), "supplemental-services missing from the wheel"
           assert services.load() is None, "the shipped list did not load"
           assert services.service_name(5353, 17) == "mdns", "5353 was not named"
-          # The other file that has to be listed as package data. Left out, a
-          # collector started with --web prints a URL that serves an error, so
-          # it is checked here rather than discovered by somebody using it.
+          # The page, which has to be listed as package data too. Left out, a
+          # collector started with --web stops at startup, so it is checked
+          # here rather than discovered by somebody using it.
           page = here / "web.html"
           assert page.exists(), "web.html missing from the wheel"
+          # And the two files every page is assembled from. Left out, the
+          # page cannot be put together and a collector started with --web
+          # stops at startup.
+          assert (here / "web-shared.css").exists(), "web-shared.css missing"
+          assert (here / "web-shared.js").exists(), "web-shared.js missing"
           assert "<title>nettail</title>" in web.load_page(), "the page did not load"
+          # And the search page, which is loaded at startup beside the live
+          # one, so a wheel without it stops every collector started with
+          # --web, store or no store.
+          assert (here / "search.html").exists(), "search.html missing"
+          assert "<title>nettail search</title>" in web.load_page(
+              web.SEARCH_PAGE_FILE), "the search page did not load"
           # And the font the page asks for, with the licence that has to
           # travel beside it. Left out, the browser view quietly loses its
           # flags on any machine whose own fonts have none.

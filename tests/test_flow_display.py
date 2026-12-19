@@ -6,6 +6,7 @@ rendering one and reading the result rather than through the receive loop.
 import argparse
 import io
 import sys
+from datetime import datetime
 
 from harness import check, finish, plain
 from netflume import tcp_flags_str
@@ -16,8 +17,10 @@ from nettail.display import (
     ENDPOINT_WIDTH,
     FLAGS_WIDTH,
     HEADER_LINE,
+    StoredNames,
     flow_macs,
     render,
+    row_cells,
     way,
 )
 
@@ -169,5 +172,72 @@ check("and it is a width, not a zero standing in for one", FLAGS_WIDTH > 0,
 # width above is what the column is sized to and not what every cell holds.
 check("an exporter that sent no flags at all says nothing",
       tcp_flags_str(None) == "", repr(tcp_flags_str(None)))
+
+# --- a stored row keeps its own time and its own names ----------------------
+OLD = 1755780000 - 3 * 86400          # three days before HDR's export time
+v9 = flow(first_switched=1000, last_switched=2000)
+old_hdr = {"exporter": "192.0.2.254", "unix_secs": OLD, "sys_uptime": 46000}
+stored_args = argparse.Namespace(verbose=False, json=False, named_hosts=False,
+                                 show_macs=False)
+stamp = datetime.fromtimestamp(OLD - 45).strftime("%H:%M:%S")
+cells = row_cells(v9, old_hdr, stored_args, None, main.SizeScale(),
+                  when=OLD - 45.0)
+check("a stored row prints the time it was given",
+      cells[0][0].startswith(stamp), cells[0][0])
+cells = row_cells(v9, old_hdr, stored_args, None, main.SizeScale())
+check("and without one falls back, as a live row does",
+      cells[0][0].strip() != "", cells[0][0])
+
+names = StoredNames({"src_addr": "192.0.2.7", "dst_addr": "198.51.100.9",
+                     "src_host": "laptop"})
+check("a stored name is answered for its own address",
+      names.lookup("192.0.2.7") == "laptop")
+check("no name where none was stored", names.lookup("198.51.100.9") is None)
+check("and none for an address the flow never had",
+      names.lookup("203.0.113.1") is None)
+check("a record from before names were kept draws without one",
+      StoredNames({"src_addr": "192.0.2.7"}).lookup("192.0.2.7") is None)
+
+# --- a flow's names are kept for the addresses its row draws ----------------
+#
+# An exporter that sends only post-NAT addresses has nothing under the raw
+# names, and the row, the index and StoredNames all ask `flow_endpoints`.
+# Looked up by the raw names, such a flow was stored with no name and no
+# country, and its searched row showed addresses where its live row showed
+# names.
+
+
+class DocNames:
+    """A resolver that knows the two documentation addresses below."""
+
+    KNOWN = {"192.0.2.7": "laptop.example", "198.51.100.9": "server.example"}
+
+    def lookup(self, addr):
+        return self.KNOWN.get(addr)
+
+
+nat_only = {"post_nat_src_addr": "192.0.2.7", "post_nat_dst_addr": "198.51.100.9",
+            "src_port": 51234, "dst_port": 443, "proto": 6, "packets": 2,
+            "octets": 120}
+real_country_of = main.cli.country.country_of
+main.cli.country.country_of = {"192.0.2.7": "ZZ", "198.51.100.9": "YY"}.get
+try:
+    kept = main.cli.flow_record(nat_only, {"exporter": "192.0.2.254",
+                                           "version": 10, "unix_secs": OLD},
+                                DocNames())
+finally:
+    main.cli.country.country_of = real_country_of
+check("a post-NAT-only flow keeps the names of the addresses it draws",
+      (kept.get("src_host"), kept.get("dst_host"))
+      == ("laptop.example", "server.example"), repr(kept))
+check("and their countries",
+      (kept.get("src_country"), kept.get("dst_country")) == ("ZZ", "YY"),
+      repr(kept))
+check("and its raw address fields are left as they arrived",
+      "src_addr" not in kept and "dst_addr" not in kept, repr(kept))
+stored_names = StoredNames(kept)
+check("so a search draws its names from the stored record",
+      stored_names.lookup("192.0.2.7") == "laptop.example"
+      and stored_names.lookup("198.51.100.9") == "server.example")
 
 finish("flow display")

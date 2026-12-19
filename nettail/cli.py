@@ -28,7 +28,17 @@ from netflume import (
     flow_timestamp,
 )
 
-from . import __version__, config, country, detail, jsonout, services, session, store
+from . import (
+    __version__,
+    config,
+    country,
+    detail,
+    jsonout,
+    search,
+    services,
+    session,
+    store,
+)
 from .colour import (
     C,
     PlainStream,
@@ -38,16 +48,15 @@ from .colour import (
     strip_payload,
 )
 from .display import (
-    COLUMNS,
-    ENDPOINT_WIDTH,
-    FLAGS_WIDTH,
     HEADER_LINE,
+    StoredNames,
     address_colour,
     extra_lines,
     filter_terms,
     proto_colour,
     render,
     row_cells,
+    web_columns,
 )
 from .feed import Feed
 from .keys import (
@@ -88,6 +97,8 @@ from .web import (
     KEY_QUEUE_MAX,
     LOOKUP_QUEUE_MAX,
     RESTORE_MAX,
+    SEARCH_QUEUE_MAX,
+    SEARCH_UNREADABLE,
     WEB_ENDPOINT_WIDTH,
     WEB_TOKEN_ENV,
     WebInterface,
@@ -150,8 +161,14 @@ def flow_record(rec, hdr, resolver):
                        ("_sampling_rate", "sampling_rate")):
         if hdr.get(field) is not None:
             out[key] = hdr[field]
-    src_host = resolver.lookup(rec.get("src_addr"))
-    dst_host = resolver.lookup(rec.get("dst_addr"))
+    # Looked up by the two ends the row draws, which the store indexes and a
+    # search's `StoredNames` answers by. An exporter that sends only post-NAT
+    # addresses has nothing under the raw names, and asked by those, such a
+    # flow was kept with no name and no country, so its searched row showed
+    # addresses where its live row had shown names.
+    src, dst = flow_endpoints(rec)
+    src_host = resolver.lookup(src)
+    dst_host = resolver.lookup(dst)
     if src_host:
         out["src_host"] = src_host
     if dst_host:
@@ -162,13 +179,44 @@ def flow_record(rec, hdr, resolver):
     # from the code and nobody can go the other way. Absent, as the hostnames
     # above are, when there is nothing to say: no database, no country marking
     # asked for, or an address the database had no answer to.
-    src_country = country.country_of(rec.get("src_addr"))
-    dst_country = country.country_of(rec.get("dst_addr"))
+    src_country = country.country_of(src)
+    dst_country = country.country_of(dst)
     if src_country:
         out["src_country"] = src_country
     if dst_country:
         out["dst_country"] = dst_country
     return out
+
+
+def stored_header(record):
+    """The header a stored record was drawn under, rebuilt from the record.
+
+    `flow_record` copied what the header knew into the record's underscored
+    keys, so this is that copy read back. Every row drawn out of the store
+    goes through it, replayed, scrolled back to or searched for, so that the
+    three cannot come to rebuild one header three ways.
+    """
+    return {
+        "exporter": record["_exporter"],
+        "version": record["_version"],
+        "unix_secs": record.get("_export_time"),
+        "sys_uptime": record.get("_uptime"),
+        "received": record.get("_received"),
+        "sampling_rate": record.get("_sampling_rate"),
+        "sequence": record.get("_sequence"),
+        "domain": record.get("_domain"),
+    }
+
+
+def country_credit():
+    """The credit the loaded database is owed, as a browser is sent it.
+
+    The words and the address apart, or None where nothing is owed. One
+    function because two answers carry it, the status frame and a search,
+    and the licence asks for the same credit wherever the data is shown.
+    """
+    owed = country.credit()
+    return {"text": owed[0], "url": owed[1]} if owed else None
 
 
 # Whether the browser is to be shown colour. Settled once by main() and read
@@ -1522,10 +1570,10 @@ def build_parser():
                     type=store.store_arg, metavar="FILE",
                     default=store.default_path(),
                     help="where to keep the local SQLite history of shown "
-                         "flows, which the browser view scrolls back into and "
-                         "replays a returning tab from. On by default, "
-                         "writing to %s; given a path, writes there instead, "
-                         "and %s keeps no history at all"
+                         "flows, which the browser view scrolls back into, "
+                         "searches and replays a returning tab from. On by "
+                         "default, writing to %s; given a path, writes there "
+                         "instead, and %s keeps no history at all"
                          % (store.default_path(), store.OFF))
     ap.add_argument("--flow-retention-days", type=store.retention_arg,
                     default=14, metavar="DAYS",
@@ -1611,11 +1659,11 @@ def build_parser():
                               "https://flows.example.com. The view answers to "
                               "that name with no port or with the URL's own "
                               "and takes the page's requests (key presses, "
-                              "row clicks, filters and scrolling back) from "
-                              "that origin, the printed URL becomes it, and "
-                              "the name narrows the view as --web-host does. "
-                              "The proxy serves the view from the root of "
-                              "that name")
+                              "row clicks, filters, scrolling back and "
+                              "searches) from that origin, the printed URL "
+                              "becomes it, and the name narrows the view as "
+                              "--web-host does. The proxy serves the view "
+                              "from the root of that name")
     web_grp.add_argument("--web-token", type=web_token_arg, default=None,
                          metavar="TOKEN",
                          help="use this token in the URL instead of a fresh "
@@ -2077,6 +2125,12 @@ def main():
     # with exactly that refusal, after the greeting had gone out, on every
     # return from the background.
     lookup_queue = queue.Queue(maxsize=LOOKUP_QUEUE_MAX)
+    # And where a search's records wait to be drawn. The request thread has
+    # walked the store already, on a read-only connection of its own; what a
+    # row looks like is still decided here, from the display settings and the
+    # size scale this thread owns, so the records come here to be made into
+    # rows and the answer goes back on the job.
+    search_queue = queue.Queue(maxsize=SEARCH_QUEUE_MAX)
     # The flows a browser may still ask about, keyed by the serial `web_flow`
     # stamped on each and bounded per watcher; `detail.Ring` says why per
     # watcher is the bound that matters.
@@ -2182,6 +2236,9 @@ def main():
     # for the reason `shown_flows` below is: the receive loop writes it and it
     # is read in the same nested scope.
     port_told = [False]
+    # Whether a search's rows that could not be drawn have been reported. Once
+    # a run, as the port above is, for the reason written in `answer_search`.
+    draw_told = [False]
     # Refused origins on their way to stderr. The flag's value is the origin
     # the server holds, both having been through `web_url_arg`.
     origin_reports = OriginReports(public=args.web_url)
@@ -2396,6 +2453,104 @@ def main():
             # that says there is nothing older.
             bus.history(client, [], asked=ask, before=ingest_id,
                         more=True, failed=True)
+
+    def search_answer(job):
+        """A search's records drawn as rows, with the words that go with them.
+
+        Drawn the way a scroll back draws a stored row, from the record and
+        the header it carries, under whatever the keys say now, with two
+        differences. A searched row is not a live row: it was counted when it
+        arrived, it cannot be clicked, and so it takes no serial and goes in
+        no ring. And its names come from the record through `StoredNames`,
+        never from the resolver, because what a name resolves to today is not
+        what it was then, and asking would start a lookup for every address
+        in a page of history.
+
+        A day line goes above the first row and above any row whose day
+        differs from the one before, the first compared with the day the last
+        page ended on, which the cursor carried. The day is the one the TIME
+        cell prints, so the time a row is drawn at is worked out once here
+        and handed to `row_cells`, rather than left to it: that is what keeps
+        a record with no `_timestamp` under the date its cell shows.
+        """
+        ask, result = job.ask, job.result
+        rows = []
+        day = ask.day
+        edge = None
+        for record in result.records:
+            hdr = stored_header(record)
+            when = record.get("_timestamp")
+            if when is None:
+                when = flow_timestamp(record, hdr)
+            plain, cells = web_cells(record, hdr, StoredNames(record), when)
+            drawn_on = search.day_of(when)
+            if drawn_on != day:
+                rows.append({"day": search.day_text(drawn_on)})
+                day = drawn_on
+            rows.append({
+                "cells": cells,
+                "extra": [for_web(line) for line in extra_lines(record, args)],
+            })
+            edge = plain[0].strip()
+        shown = ask.shown + len(result.records)
+        # A position of None is a walk that passed no row at all, which only
+        # an exhausted one can be, and an exhausted one uses neither.
+        reached = (result.position.received if result.position is not None
+                   else None)
+        sentence, button = search.summary(shown, result.exhausted,
+                                          result.timed_out, ask.query.newest,
+                                          edge, reached)
+        cursor = None
+        # Only where there is more to find. The handler refuses a cursor whose
+        # bounds are the wrong way round, and that is safe because a range
+        # holding nothing is exhausted on its first page and never gets one.
+        if not result.exhausted:
+            cursor = {"at": list(result.position), "shown": shown, "day": day,
+                      "lo": ask.query.lo, "hi": ask.query.hi}
+        return {"rows": rows, "summary": sentence, "button": button,
+                "cursor": cursor, "countries": country.showing(),
+                "credit": country_credit()}
+
+    def answer_search(job):
+        """Draw one search and put the answer where its request thread waits.
+
+        Exactly one reply goes on the job, and nothing here may block or let
+        an exception out: this is the receive loop, and a stored record is
+        whatever an exporter sent and a store kept, so a row that cannot be
+        drawn is answered as a history that could not be read rather than
+        taking the collector down with it. A job whose request thread has
+        stopped waiting is skipped before anything is drawn for nobody.
+        """
+        if job.abandoned.is_set():
+            return
+        failure = None
+        try:
+            answer = search_answer(job)
+        except Exception as exc:  # answered, said, and never fatal
+            failure = exc
+            answer = {"error": SEARCH_UNREADABLE}
+        try:
+            job.reply.put_nowait(answer)
+        except queue.Full:
+            # Room for one, and this is the only thing that puts there, so
+            # this is a job somebody put twice. The first answer stands.
+            pass
+        if failure is not None and not draw_told[0]:
+            # Said after the reply rather than before it, so that the reader
+            # waiting on the request thread has an answer whatever writing
+            # to this terminal does. As a repr, which escapes anything a
+            # record held that a terminal would take for a control sequence.
+            #
+            # Once a run, and the reply above is unchanged by it. The route
+            # is open to anybody holding the token, watchers given a
+            # --web-readonly URL included, and one record that will not draw
+            # fails every search that reaches it, so saying it per search
+            # would let anyone who can search write a line on this terminal
+            # as often as they cared to press the button.
+            draw_told[0] = True
+            print(f"{C.YELLOW}a search's rows could not be drawn: "
+                  f"{failure!r}{C.RESET}", file=sys.stderr)
+
     if args.web:
         web_keyset = set()
         if not args.web_readonly:
@@ -2414,7 +2569,16 @@ def main():
                            # missed-flow note and let the wheel clear Follow
                            # for nothing.
                            lookups=(lookup_queue if store.enabled(args)
-                                    else None))
+                                    else None),
+                           # A search too, for the same reason: with no store
+                           # there is nothing to search, and the queue and the
+                           # path together are what offer one.
+                           searches=(search_queue if store.enabled(args)
+                                     else None),
+                           store_path=(args.flow_store if store.enabled(args)
+                                       else None),
+                           columns=(web_columns() if store.enabled(args)
+                                    else ()))
         try:
             # Bound but not yet answering. The greeting a browser is met with
             # has to be in place before the first one can arrive, and it cannot
@@ -2569,22 +2733,7 @@ def main():
         # builds its table head and its buttons from what this program actually
         # does rather than from a second list written down in the page and left
         # to go stale. Nothing about the display is spelled out twice.
-        "columns": [{"name": name, "align": align,
-                     # A column wide enough on a terminal to hold an
-                     # address, a port, a service and a hostname is the
-                     # one that can be long enough to push a table wider
-                     # than the window. Said here rather than worked out
-                     # in the page, which would mean naming the columns
-                     # over there and having two lists to keep in step.
-                     "wrap": width >= ENDPOINT_WIDTH,
-                     # What the page lays the column out at, so that a
-                     # width lives in one file and not in two. FLAGS is
-                     # the only column COLUMNS gives no width, because a
-                     # terminal pads nothing against it, and a table has
-                     # to size it anyway: hence the fallback rather than
-                     # a zero the page would have to interpret.
-                     "width": width or FLAGS_WIDTH}
-                    for name, width, align, _gap in COLUMNS],
+        "columns": web_columns(),
         "keys": [{"key": key, "doc": doc} for key, doc in web_buttons()],
         # Every key the browser may press, as the characters a keypress
         # actually produces. A superset of the buttons above: the help key
@@ -2636,7 +2785,6 @@ def main():
         alongside, so anything the page wants to do arithmetic on it can.
         """
         talker = snap["top_talker"]
-        owed = country.credit()
         return {
             # How many flows have passed the display filter since the run
             # started, which is precisely how many a browser would have been
@@ -2670,8 +2818,7 @@ def main():
             # where to point it and the page writes down neither. Sent on a
             # database being loaded rather than on the marking being on: a
             # flag the g key turned off is still up in the rows above it.
-            "credit": ({"text": owed[0], "url": owed[1]}
-                       if owed else None),
+            "credit": country_credit(),
             "snap": snap,
             "shown": {
                 "elapsed": human_clock(snap["elapsed"]),
@@ -2695,7 +2842,26 @@ def main():
             },
         }
 
-    def web_flow(rec, hdr, record=None, n=None):
+    def web_cells(rec, hdr, names, when):
+        """One flow's cells as a browser draws them, with the plain text of each.
+
+        The one place a browser's row is built, live, replayed, scrolled back
+        to or searched for, so that every one of them is drawn at
+        `WEB_ENDPOINT_WIDTH`. Two copies of this call could drift apart, and
+        one that lost the width would draw at the terminal's and cut a long
+        name short with an ellipsis the live row never had. Only the names
+        and the time differ between callers: the resolver for a row going out
+        now and `StoredNames` for a searched one, and the time a stored row
+        prints. The plain half is for a caller that quotes a cell, as a
+        search's summary quotes the last row's time, and is returned as a list
+        of the plain cells, in the order the browser's are.
+        """
+        drawn = row_cells(rec, hdr, args, names, scale,
+                          endpoint_width=WEB_ENDPOINT_WIDTH, when=when)
+        return ([plain for plain, _painted in drawn],
+                [for_web(unpad(painted)) for _plain, painted in drawn])
+
+    def web_flow(rec, hdr, record=None, n=None, when=None):
         """A flow as a browser needs it: the cells to draw, and the record.
 
         The cells come from the same function the terminal row comes from,
@@ -2718,6 +2884,8 @@ def main():
         endpoint and pair statistics are keyed by address and outlive any one
         flow.
 
+        `when` is the time a stored row prints, passed on to `row_cells`.
+
         Only builds. `publish_flow` below sends it and keeps the record.
         """
         if n is None:
@@ -2726,9 +2894,7 @@ def main():
         else:
             serial = n
         return {
-            "cells": [for_web(unpad(painted)) for _plain, painted
-                      in row_cells(rec, hdr, args, resolver, scale,
-                                   endpoint_width=WEB_ENDPOINT_WIDTH)],
+            "cells": web_cells(rec, hdr, resolver, when)[1],
             # What the p and v keys write under the row. Finished and
             # painted by the same function the terminal prints, so that the
             # two views cannot come to disagree about what a hardware address
@@ -2751,17 +2917,8 @@ def main():
         renderer rather than the reason the store freezes any display detail into
         its own schema.
         """
-        hdr = {
-            "exporter": record["_exporter"],
-            "version": record["_version"],
-            "unix_secs": record.get("_export_time"),
-            "sys_uptime": record.get("_uptime"),
-            "received": record.get("_received"),
-            "sampling_rate": record.get("_sampling_rate"),
-            "sequence": record.get("_sequence"),
-            "domain": record.get("_domain"),
-        }
-        return web_flow(record, hdr, record=record, n=number)
+        return web_flow(record, stored_header(record), record=record, n=number,
+                        when=record.get("_timestamp"))
 
 
     def publish_flow(rec, hdr, record=None):
@@ -2864,6 +3021,20 @@ def main():
                 if client.closed:
                     continue
                 lookup(kind, client, ingest_id, term, ask)
+            # And the searches, whose rows are drawn here and nowhere else.
+            # Asked of nothing but the queue: not whether anybody is on the
+            # stream, since the search page holds none and a live tab in the
+            # background has given its own up, and not whether the display
+            # is paused, which holds live rows and has none here to hold.
+            # Either guard would leave every search to wait out its request
+            # thread's patience. Here at the top of the loop, so that a turn
+            # the socket timed out on reaches it as surely as a datagram does.
+            while True:
+                try:
+                    job = search_queue.get_nowait()
+                except queue.Empty:
+                    break
+                answer_search(job)
             # A request refused because its Host named another port, reported
             # on this thread for the reason browser keys are answered on it:
             # a line written from a request thread lands inside the scroll

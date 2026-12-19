@@ -5,12 +5,20 @@ it with `urllib`. Every read carries a timeout and every server is stopped in a
 `finally`, because a suite that hangs takes a CI job with it and this one runs
 on nine of them.
 """
+import base64
+import datetime
+import hashlib
+import http.client
 import ipaddress
 import json
+import os
 import queue
 import re
 import socket
+import sqlite3
 import struct
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,6 +26,7 @@ import urllib.request
 
 from harness import check, finish
 
+from nettail import display, search, store, web
 from nettail.feed import Feed
 from nettail.web import (
     ASK_QUEUE_MAX,
@@ -93,6 +102,54 @@ check("even under colour",
 check("and a cell of nothing but padding empties",
       unpad("      ") == "")
 
+# -- the splice that puts the shared code into a page -----------------------
+#
+# Pure, so it is asked about here with strings rather than through a server.
+# A marker missing or doubled is a page that would be served without the
+# converter or with two of it, and either way the browser says nothing, so
+# both are refused when the page is loaded rather than discovered in a tab.
+
+STYLE_MARK = "/*@shared-style@*/"
+SCRIPT_MARK = "/*@shared-script@*/"
+check("the splice puts each shared file where its marker is",
+      web.splice("a %s b %s" % (STYLE_MARK, SCRIPT_MARK), "S", "J")
+      == "a S b J")
+# The script holds `\x1b\[` and the like, which a replacement read as a
+# pattern would mangle. What goes in has to go in as it is.
+check("and puts it in as it is, backslashes and all",
+      web.splice("%s|%s" % (STYLE_MARK, SCRIPT_MARK), r"\1\g<0>", r"\x1b\[")
+      == r"\1\g<0>|\x1b\[")
+for why, broken in (
+        ("the style marker missing", "a %s" % SCRIPT_MARK),
+        ("the script marker missing", "a %s" % STYLE_MARK),
+        ("the style marker twice", "%s %s %s" % (STYLE_MARK, STYLE_MARK,
+                                                 SCRIPT_MARK)),
+        ("the script marker twice", "%s %s %s" % (STYLE_MARK, SCRIPT_MARK,
+                                                  SCRIPT_MARK))):
+    try:
+        web.splice(broken, "S", "J")
+        refused = False
+    except ValueError:
+        refused = True
+    check("a page with %s is refused" % why, refused)
+
+# There are two pages now, and a refusal that does not say which is a
+# startup error somebody has to go looking for. The page is swapped for one
+# with no markers in it by name, so what is pinned is load_page's message
+# rather than the contents of any real page.
+_real_packaged = web._packaged
+web._packaged = lambda name: ("<style></style><script></script>"
+                              if name == "unmarked.html" else _real_packaged(name))
+try:
+    web.load_page("unmarked.html")
+    said = ""
+except ValueError as exc:
+    said = str(exc)
+finally:
+    web._packaged = _real_packaged
+check("a page refused at load is named in the refusal",
+      "unmarked.html" in said, repr(said))
+
 bus = Feed()
 asks = queue.Queue(maxsize=ASK_QUEUE_MAX)
 lookups = queue.Queue(maxsize=LOOKUP_QUEUE_MAX)
@@ -122,6 +179,92 @@ def post(route, payload, origin=None):
     except urllib.error.HTTPError as exc:
         return exc.code
 
+
+def post_raw(target, route, payload, origin=None):
+    """POST to `target` and give back the code, the headers and the body.
+
+    The search route answers in the response itself, refusals included, so
+    unlike `post` this keeps what was said as well as the code.
+    """
+    there = "127.0.0.1:%d" % target.port
+    headers = {"Host": there, "Content-Type": "application/json"}
+    if origin:
+        headers["Origin"] = origin
+    request = urllib.request.Request(
+        "http://%s/t/%s/%s" % (there, target.token, route),
+        data=json.dumps(payload).encode("utf-8"), headers=headers,
+        method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as answer:
+            return answer.status, answer.headers, answer.read()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.headers, exc.read()
+
+
+def post_json(route, payload, to=None, origin=None):
+    """POST a search and give back the code and the parsed answer.
+
+    The answer is None when it was not json, which is what the refusals
+    made before the search route is reached look like. Waits for the slot
+    to come free before returning: it is released after the answer is
+    written, so a check that posted again at once could find it still held
+    and read a busy refusal that is no fault of the route.
+    """
+    target = to if to is not None else searching
+    code, _headers, raw = post_raw(target, route, payload, origin)
+    deadline = time.time() + TIMEOUT
+    while target.search_slot.locked() and time.time() < deadline:
+        time.sleep(0.01)
+    try:
+        return code, json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return code, None
+
+
+def get_raw(target, route):
+    """GET a route from `target` and give back the code, the headers and body.
+
+    A refusal is a code like any other here, so that a page that is not
+    served yet fails the checks that read it rather than the whole suite.
+    """
+    there = "127.0.0.1:%d" % target.port
+    request = urllib.request.Request(
+        "http://%s/t/%s/%s" % (there, target.token, route),
+        headers={"Host": there})
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as answer:
+            return answer.status, answer.headers, answer.read()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.headers, exc.read()
+
+
+def markers_in_place(name):
+    """Whether a page on disk puts each shared file where it can only mean one
+    thing: the style inside its style, the script inside its script and after
+    the BASE the script reads.
+
+    The splice counts the markers and nothing more, so two swapped round
+    would put the converter in the stylesheet and the colours in the script,
+    and the page would load and draw nothing, with no error anywhere.
+    """
+    package = os.path.dirname(os.path.abspath(web.__file__))
+    try:
+        with open(os.path.join(package, name), encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    style = re.search(r"<style\b[^>]*>(.*?)</style>", text, re.S)
+    script = re.search(r"<script\b[^>]*>(.*?)</script>", text, re.S)
+    if style is None or script is None:
+        return False
+    inside = script.group(1)
+    return (STYLE_MARK in style.group(1) and SCRIPT_MARK not in style.group(1)
+            and SCRIPT_MARK in inside and STYLE_MARK not in inside
+            and -1 < inside.find("var BASE =") < inside.find(SCRIPT_MARK))
+
+
 check("starting reports a url", url.startswith("http://127.0.0.1:"))
 check("with the token in the path", "/t/%s/" % site.token in url)
 check("and the port it actually bound", ":%d/" % site.port in url)
@@ -133,7 +276,8 @@ try:
     page = urllib.request.urlopen(
         urllib.request.Request("http://%s/t/%s/" % (host, site.token),
                                headers={"Host": host}), timeout=TIMEOUT)
-    body = page.read().decode("utf-8")
+    raw = page.read()
+    body = raw.decode("utf-8")
     check("the page is html", page.headers["Content-Type"].startswith("text/html"))
     check("and carries its policy", bool(page.headers["Content-Security-Policy"]))
     check("which forbids everything by default",
@@ -201,10 +345,10 @@ try:
           "the colgroup is what the fixed layout is fixed at")
 
     # -- the flags font ---------------------------------------------------
-    # The one thing this interface serves besides the page, and the exception
-    # to its being a single file. It is asked for through BASE like the stream
-    # and the key route, because the page answers at two addresses, with and
-    # without the trailing slash, and a relative url in CSS would resolve
+    # The one file this interface serves that is not a page, and the exception
+    # to each page being a single file. It is asked for through BASE like the
+    # stream and the key route, because the page answers at two addresses, with
+    # and without the trailing slash, and a relative url in CSS would resolve
     # against whichever one the reader arrived by.
     check("the page asks for the font through BASE, not relatively",
           re.search(r"BASE\s*\+\s*['\"]/flags\.woff2", body) is not None,
@@ -223,6 +367,118 @@ try:
           body.count("new FontFace(") == 1, str(body.count("new FontFace(")))
     check("the policy lets it fetch that font, and only from here",
           "font-src 'self'" in page.headers["Content-Security-Policy"])
+
+    # -- one copy of what the two pages share -----------------------------
+    # The colour converter, the credit link, the font loader and the base
+    # style live in two files of their own and are spliced into a page when
+    # it is loaded, so that the search page draws a row exactly as this one
+    # does without a second copy of the code to fall out of step with it.
+    # Everything above greps what is served, which is the spliced page, and
+    # that is the point: a grep of the file on disk would pass for code that
+    # no longer lives there.
+    package = os.path.dirname(os.path.abspath(web.__file__))
+
+    def packaged(name):
+        with open(os.path.join(package, name), encoding="utf-8") as handle:
+            return handle.read()
+
+    shared_script = packaged(web.SHARED_SCRIPT_FILE)
+    shared_style = packaged(web.SHARED_STYLE_FILE)
+    on_disk = packaged(web.PAGE_FILE)
+    check("the converter is in the served page exactly once",
+          body.count("function ansi(") == 1, str(body.count("function ansi(")))
+    check("and it comes from the shared script",
+          "function ansi(" in shared_script)
+    pages = [name for name in os.listdir(package) if name.endswith(".html")]
+    check("and from no page on disk",
+          not any("function ansi(" in packaged(name) for name in pages),
+          repr(pages))
+    check("no marker is left in what is served",
+          "/*@shared-style@*/" not in body and "/*@shared-script@*/" not in body
+          and "@shared-" not in body)
+    check("the page served is the page load_page assembles",
+          web.load_page("web.html") == body)
+
+    # Every function the page had, once. A splice that put the shared code in
+    # twice, or a move that left a copy behind, is a second definition that
+    # quietly wins, and nothing in the browser would say so.
+    declared = re.findall(r"function\s+([A-Za-z_$][\w$]*)\s*\(", body)
+    check("no function is declared twice in the served page",
+          len(declared) == len(set(declared)),
+          repr(sorted({n for n in declared if declared.count(n) > 1})))
+    for name in ("SGR", "cube", "ansi", "creditLink", "askedForFlags",
+                 "wantFlags"):
+        spelled = r"(?:function\s+%s\s*\(|var\s+%s\s*=)" % (name, name)
+        check("%s is defined once in what is served" % name,
+              len(re.findall(spelled, body)) == 1)
+        check("and only in the shared script, not the page on disk: %s" % name,
+              re.search(spelled, shared_script) is not None
+              and re.search(spelled, on_disk) is None)
+
+    def rule_heads(css):
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        return [head.strip() for head in re.findall(r"([^{};]+)\{", css)]
+
+    served_style = "".join(re.findall(r"<style\b[^>]*>(.*?)</style>", body, re.S))
+    heads = rule_heads(served_style)
+    # `*` heads two rules and `:root` two, one for each colour scheme, and
+    # both were so before the style was shared. Anything else heading two
+    # rules is a rule that arrived twice.
+    twice = sorted({h for h in heads if heads.count(h) > 1} - {"*", ":root"})
+    check("no other selector heads two rules in the served style",
+          not twice, repr(twice))
+    page_heads = set(rule_heads("".join(
+        re.findall(r"<style\b[^>]*>(.*?)</style>", on_disk, re.S))))
+    for head in rule_heads(shared_style):
+        check("the shared rule %s is served" % head, head in heads)
+        check("and is not also in the page on disk: %s" % head,
+              head not in page_heads)
+
+    # The policy is computed from the assembled page, so its hashes have to
+    # be of the bytes a browser is actually handed. Hashed here from the
+    # response rather than through the module's own pattern, so that the two
+    # are not the same mistake made twice.
+    policy = page.headers["Content-Security-Policy"]
+    blocks = re.findall(rb"<(script|style)\b[^>]*>(.*?)</\1>", raw, re.S | re.I)
+    check("the served page has its style and its script inline",
+          sorted(tag.lower() for tag, _ in blocks) == [b"script", b"style"],
+          repr([tag for tag, _ in blocks]))
+    for tag, inline in blocks:
+        token = "'sha256-%s'" % base64.b64encode(
+            hashlib.sha256(inline).digest()).decode("ascii")
+        check("the policy names the served %s by its hash" % tag.decode(),
+              "%s-src %s" % (tag.decode().lower(), token) in policy, policy)
+    check("and names nothing else",
+          policy.count("'sha256-") == len(blocks), policy)
+
+    # The shared script reads a BASE it does not define, and the page has to
+    # have defined it by the time that line runs, so it is the page's own
+    # definition that comes first in what is served.
+    check("the shared script reads BASE",
+          "BASE +" in shared_script)
+    check("and leaves defining it to the page",
+          re.search(r"\bvar\s+BASE\b|\bBASE\s*=[^=]", shared_script) is None)
+    check("which defines it before the shared script uses it",
+          -1 < body.find("var BASE =") < body.find("function wantFlags("))
+    check("the live page puts each marker inside the block it belongs in",
+          markers_in_place(web.PAGE_FILE))
+
+    # The way to the search page, shown only when the greeting says there is
+    # a store to search. Asked of the greeting rather than assumed, so a tab
+    # kept open across a restart without a store loses the link with it.
+    check("the live page has a link to the search page",
+          re.search(r'<a[^>]*id="searchLink"[^>]*\shidden', body) is not None)
+    check("and shows it on what the greeting says",
+          "hello.search" in body)
+    check("addressed through BASE like everything else",
+          re.search(r'BASE\s*\+\s*"/search"', body) is not None)
+    # Every colour the style reads is a variable some rule in it sets, which
+    # is what a variable that moved one way and a reader that stayed would
+    # break, and a browser would fall back to the initial value in silence.
+    used = set(re.findall(r"var\((--[\w-]+)\)", body))
+    defined = set(re.findall(r"(--[\w-]+)\s*:", served_style))
+    check("every variable the page reads is defined in what is served",
+          bool(used) and used <= defined, repr(sorted(used - defined)))
 
     font = urllib.request.urlopen(
         urllib.request.Request("http://%s/t/%s/flags.woff2" % (host, site.token),
@@ -1130,6 +1386,599 @@ try:
                   exc.code == 503, str(exc.code))
     finally:
         closing.stop(timeout=1.0)
+
+    # -- searching the stored flows ---------------------------------------
+    #
+    # The one route that answers with its result, since the search page has
+    # no stream for one to arrive on. The request thread validates, takes the
+    # one search slot, walks the store through a read-only connection of its
+    # own and hands the records to the receive thread to draw. A thread in the
+    # suite stands in for the receive thread here, and answers with how many
+    # records it was handed, which is what lets a check see what the walk
+    # found without anything being drawn.
+
+    # The columns a search answer carries are the greeting's, moved into
+    # display.py so that two callers share one list. Compared as text rather
+    # than as dicts, because dict equality ignores the order of the keys and
+    # the greeting has to come out exactly as it did before the move.
+    before_move = [{"name": name, "align": align,
+                    "wrap": width >= display.ENDPOINT_WIDTH,
+                    "width": width or display.FLAGS_WIDTH}
+                   for name, width, align, _gap in display.COLUMNS]
+    check("web_columns is the list the greeting carried, byte for byte",
+          json.dumps(display.web_columns()) == json.dumps(before_move))
+
+    # Without a store there is nothing to search, and the route says so in
+    # the words the history route uses.
+    code, _headers, raw = post_raw(site, "search", {})
+    check("a collector with no store refuses a search",
+          code == 404 and b"this collector keeps no flow history" in raw,
+          "%r %r" % (code, raw))
+    code, _headers, raw = get_raw(site, "search")
+    check("and does not serve the search page, in the same words",
+          code == 404 and b"this collector keeps no flow history" in raw,
+          "%r %r" % (code, raw))
+    plain_stream = open_stream(site)
+    try:
+        frames = read_frames(plain_stream, 1)
+        check("and its greeting says there is no search",
+              bool(frames) and frames[0][1].get("search") is False,
+              repr(frames))
+    finally:
+        plain_stream.close()
+    deadline = time.time() + TIMEOUT
+    while bus.clients and time.time() < deadline:
+        time.sleep(0.05)
+
+    search_dir = tempfile.mkdtemp(prefix="nettail-web-search-")
+    search_path = os.path.join(search_dir, "flows.sqlite3")
+    writer = store.FlowStore(search_path, retention_days=7)
+
+    def stored(src, dst, sport, dport, received):
+        return writer.write({
+            "_received": received, "_timestamp": received,
+            "_exporter": "192.0.2.254", "_version": 5, "src_addr": src,
+            "dst_addr": dst, "src_port": sport, "dst_port": dport,
+            "proto": 6, "octets": 100, "packets": 1})
+
+    stored("192.0.2.1", "198.51.100.1", 40001, 443, 1000.0)
+    stored("2001:db8::1", "203.0.113.5", 40002, 53, 1001.0)
+    stored("192.0.2.2", "198.51.100.2", 5000, 0, 1002.0)
+    stored("192.0.2.3", "198.51.100.3", 40004, 80, 1003.0)
+    stored("192.0.2.4", "198.51.100.4", 40005, 443, 1004.0)
+    writer.flush()
+
+    # The stand-in for the receive loop. It keeps every job it is handed so
+    # that a check can read what the request thread asked for, and answers
+    # each the way the brief for the real one says an answer is shaped.
+    drained = queue.Queue(maxsize=2)
+    taken = []
+    # Set to have the next job answered as a draw that failed, which is the
+    # one reply the receive loop gives that is not an answer.
+    failing = []
+
+    def stand_in():
+        while True:
+            job = drained.get()
+            if job is None:
+                return
+            taken.append(job)
+            if failing:
+                failing.pop()
+                job.reply.put({"error": web.SEARCH_UNREADABLE})
+                continue
+            job.reply.put({"rows": [len(job.result.records)], "summary": "s",
+                           "button": None, "cursor": None, "countries": False,
+                           "credit": None})
+
+    threading.Thread(target=stand_in, daemon=True).start()
+    columns = [{"name": "X", "align": "<", "wrap": False, "width": 4}]
+    searching = WebInterface(Feed(), queue.Queue(maxsize=8), {"e"},
+                             bind="127.0.0.1", port=0, searches=drained,
+                             store_path=search_path, columns=columns)
+    searching.start()
+    unanswered = queue.Queue(maxsize=web.SEARCH_QUEUE_MAX)
+    silent = WebInterface(Feed(), queue.Queue(maxsize=8), set(),
+                          bind="127.0.0.1", port=0, searches=unanswered,
+                          store_path=search_path, columns=columns)
+    silent.start()
+    watcher_only = WebInterface(Feed(), queue.Queue(maxsize=8), set(),
+                                bind="127.0.0.1", port=0, readonly=True,
+                                searches=drained, store_path=search_path,
+                                columns=columns)
+    watcher_only.start()
+    try:
+        check("a search needs a queue and a store both",
+              searching.search_enabled and not WebInterface(
+                  Feed(), queue.Queue(), set(), searches=drained).search_enabled
+              and not WebInterface(Feed(), queue.Queue(), set(),
+                                   store_path=search_path).search_enabled)
+
+        # -- the search page ----------------------------------------------
+        #
+        # Served beside the live page and held to the same rules: nothing
+        # off the wire becomes markup, the policy names exactly what is
+        # inline, and the page decides nothing the collector decides. It
+        # posts what the reader typed and draws what comes back, so a column
+        # name, a sentence or a sum over times written into it is a second
+        # copy of something the collector already says.
+        code, headers, raw = get_raw(searching, "search")
+        sought = raw.decode("utf-8")
+        check("the search page is served", code == 200, "%r %r" % (code, raw[:80]))
+        check("as html", str(headers.get("Content-Type")).startswith("text/html"))
+        policy = str(headers.get("Content-Security-Policy"))
+        check("with a policy that forbids everything by default",
+              "default-src 'none'" in policy, policy)
+        check("not kept", headers.get("Cache-Control") == "no-store")
+        check("and sending no referrer",
+              headers.get("Referrer-Policy") == "no-referrer")
+        for hole in (r"innerHTML\s*=", r"outerHTML\s*=", r"insertAdjacentHTML",
+                     r"document\.write", r"\.srcdoc", r"eval\("):
+            check("the search page never builds markup: %s" % hole,
+                  re.search(hole, sought) is None)
+        check("nor a selector out of what it was given",
+              re.search(r"querySelector(All)?\s*\([^)]*\+", sought) is None)
+        check("the search page has the converter exactly once",
+              sought.count("function ansi(") == 1,
+              str(sought.count("function ansi(")))
+        check("and is the page load_page assembles",
+              code == 200 and web.load_page(web.SEARCH_PAGE_FILE) == sought)
+        check("the search page puts each marker inside the block it belongs in",
+              markers_in_place("search.html"))
+        check("and defines BASE before the shared script uses it",
+              -1 < sought.find("var BASE =") < sought.find("function wantFlags("))
+        check("and takes the search off the end of its own address",
+              re.search(r"var BASE = location\.pathname[^;]*/search", sought)
+              is not None)
+        check("and posts to the route beside it",
+              re.search(r'BASE\s*\+\s*"/search"', sought) is not None)
+        blocks = re.findall(rb"<(script|style)\b[^>]*>(.*?)</\1>", raw,
+                            re.S | re.I)
+        check("the search page has its style and its script inline",
+              sorted(tag.lower() for tag, _ in blocks) == [b"script", b"style"],
+              repr([tag for tag, _ in blocks]))
+        for tag, inline in blocks:
+            token = "'sha256-%s'" % base64.b64encode(
+                hashlib.sha256(inline).digest()).decode("ascii")
+            check("its policy names the served %s by its hash" % tag.decode(),
+                  "%s-src %s" % (tag.decode().lower(), token) in policy, policy)
+        check("and names nothing else",
+              policy.count("'sha256-") == len(blocks), policy)
+        # The arrow's column has no name, and an empty string is not one.
+        quoted = [name for name, _w, _a, _g in display.COLUMNS
+                  if name and ('"%s"' % name in sought
+                               or "'%s'" % name in sought)]
+        check("the search page names no column", code == 200 and not quoted,
+              repr(quoted))
+        sums = [what for what in ("new Date", "Date.now", "getTimezoneOffset",
+                                  "toISOString") if what in sought]
+        check("and does no time arithmetic", code == 200 and not sums,
+              repr(sums))
+        unread = [name for name in ("columns", "rows", "summary", "button",
+                                    "cursor", "zone", "credit", "countries")
+                  if re.search(r"\.%s\b" % name, sought) is None]
+        check("and reads every part of an answer", not unread, repr(unread))
+        written = [words for words in ("That is every match", "Keep searching",
+                                       "Older", "Newer", "No flows match",
+                                       "collector time") if words in sought]
+        check("and writes none of the collector's sentences",
+              code == 200 and not written, repr(written))
+        # A run of digits long enough becomes Infinity as a number, which
+        # goes over the wire as null and searched every port. Only five
+        # digits or fewer are sent as a number; anything longer goes as its
+        # text, for the collector to refuse in its own words.
+        porting = re.search(r"function port\(\) \{(.*?)\n  \}", sought, re.S)
+        check("the page sends a port of more than five digits as its text",
+              porting is not None
+              and re.search(r"\.length\s*<=\s*5", porting.group(1)) is not None,
+              repr(porting and porting.group(1)))
+        # A continue posts what the first page sent, kept in `sent`, and
+        # reads no box: a box edited since would change the search halfway
+        # through its pages, under a cursor made for the old one.
+        carrying = re.search(r"function carryOn\(\) \{(.*?)\n  \}", sought,
+                             re.S)
+        read = [name for name in ("srcBox", "dstBox", "portBox", "fromBox",
+                                  "toBox", "orderBox", "port(", "address(")
+                if carrying is not None and name in carrying.group(1)]
+        check("a continue reads none of the boxes",
+              carrying is not None and not read,
+              repr((read, carrying and carrying.group(1))))
+        # The boxes are written back from the answer to a new search and
+        # never from a continue's, which overwrote a time being typed. Both
+        # writes are inside the one block that asks, and there are no others.
+        guarded = re.search(r"\n(\s*)if \(fresh\) \{\n(.*?)\n\1\}", sought,
+                            re.S)
+        writes = re.findall(r"(?:fromBox|toBox)\.value = answer\.", sought)
+        check("the boxes are written back on a new search only",
+              guarded is not None and len(writes) == 2
+              and "fromBox.value = answer.from" in guarded.group(2)
+              and "toBox.value = answer.to" in guarded.group(2),
+              repr((guarded and guarded.group(2), writes)))
+
+        code, headers, raw = post_raw(searching, "search", {})
+        deadline = time.time() + TIMEOUT
+        while searching.search_slot.locked() and time.time() < deadline:
+            time.sleep(0.01)
+        answer = json.loads(raw.decode("utf-8"))
+        check("a search is answered in the response", code == 200,
+              "%r %r" % (code, raw))
+        check("as json that is not kept",
+              headers["Content-Type"].startswith("application/json")
+              and headers["Cache-Control"] == "no-store", repr(dict(headers)))
+        check("carrying what the receive loop drew from every stored flow",
+              answer.get("rows") == [5] and answer.get("summary") == "s",
+              repr(answer))
+        check("and the columns it was given", answer.get("columns") == columns,
+              repr(answer.get("columns")))
+        check("and the zone the times are in",
+              str(answer.get("zone", "")).startswith("collector time, UTC"),
+              repr(answer.get("zone")))
+        # No To was typed, so none is written back. An empty To is now, and
+        # a To filled in from the answer stopped every later search from the
+        # boxes at the minute this one ran.
+        check("and the timeframe as the boxes write it, from the beginning",
+              "from" in answer and answer["from"] is None
+              and "to" in answer and answer["to"] is None,
+              repr((answer.get("from"), answer.get("to"))))
+        job = taken[-1] if taken else None
+        check("the receive loop was handed a job with the ask on it",
+              isinstance(job, web.SearchJob) and job.ask.after is None
+              and job.ask.shown == 0 and job.ask.day is None
+              and job.ask.query.newest is True, repr(job and job.ask))
+
+        # Review Focus 2: an address typed in another spelling, with spaces
+        # round it from a paste, finds the flow stored in the decoder's.
+        code, answer = post_json("search", {"src": " 2001:DB8::0001 "})
+        check("an IPv6 address typed another way finds the stored flow",
+              code == 200 and answer["rows"] == [1]
+              and taken[-1].ask.query.src == "2001:db8::1"
+              and taken[-1].result.records[0]["src_addr"] == "2001:db8::1",
+              repr(answer))
+        # Review Focus 1: port 0 is a port and not the absence of one.
+        code, answer = post_json("search", {"port": 0})
+        check("port 0 is searched for, not taken as no port",
+              code == 200 and answer["rows"] == [1]
+              and taken[-1].ask.query.port == 0
+              and taken[-1].result.records[0]["dst_port"] == 0, repr(answer))
+        # A To box means through the end of its minute, and the answer
+        # writes the same minute back into the box, so a page searching
+        # again from its boxes asks for what it asked for the first time.
+        posted_to = "2026-12-18T11:30"
+        code, answer = post_json("search", {"to": posted_to})
+        start = datetime.datetime.fromisoformat(posted_to).timestamp()
+        check("a posted To is searched through the end of its minute",
+              code == 200 and start + 59.999 <= taken[-1].ask.query.hi
+              < start + 60.0, repr(taken[-1].ask.query.hi - start))
+        check("and the answer writes back the minute that was posted",
+              code == 200 and answer.get("to") == posted_to,
+              repr(answer.get("to")))
+        # A preset and a From with the To left empty both run up to now, and
+        # neither writes a To back: the page opens on a preset, so a To
+        # written then froze every search from the boxes at that minute.
+        code, answer = post_json("search", {"last": 3600})
+        check("a preset writes back the From it resolved to",
+              code == 200 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d",
+                                           str(answer.get("from"))) is not None,
+              repr(answer and answer.get("from")))
+        check("and no To", code == 200 and "to" in answer
+              and answer["to"] is None, repr(answer and answer.get("to")))
+        code, answer = post_json("search", {"from": "2026-12-18T11:00",
+                                            "to": None})
+        check("a From with the To left empty writes back no To either",
+              code == 200 and answer.get("from") == "2026-12-18T11:00"
+              and "to" in answer and answer["to"] is None,
+              repr(answer and (answer.get("from"), answer.get("to"))))
+        code, answer = post_json("search", {"order": "oldest",
+                                            "dst": "198.51.100.1"})
+        check("an order and a destination reach the query",
+              code == 200 and answer["rows"] == [1]
+              and taken[-1].ask.query.newest is False
+              and taken[-1].ask.query.dst == "198.51.100.1", repr(answer))
+
+        # A continue runs over the bounds its first page resolved, so its
+        # cursor carries them and they beat anything the clock says now.
+        # Both numbers of `at` are integers here, because a browser writes
+        # 1004.0 back as 1004.
+        cursor = {"at": [1004, 5], "shown": 7, "day": "2026-12-17",
+                  "lo": 1001, "hi": 1003}
+        code, answer = post_json("search", {"cursor": cursor})
+        asked = taken[-1].ask if taken else None
+        check("a cursor written back with whole numbers is taken",
+              code == 200, "%r %r" % (code, answer))
+        check("and the search runs over its bounds, after its position",
+              answer is not None and answer.get("rows") == [3]
+              and asked.query.lo == 1001.0 and asked.query.hi == 1003.0
+              and tuple(asked.after) == (1004.0, 5),
+              repr((answer, asked)))
+        check("carrying on its count and its day",
+              asked.shown == 7 and asked.day == "2026-12-17", repr(asked))
+        check("and a continue writes back no To, whatever its bounds",
+              answer is not None and "to" in answer and answer["to"] is None,
+              repr(answer and answer.get("to")))
+
+        # The last minute a To box takes is local time, so west of UTC it is
+        # after the year 3000 has begun there. A first page searched up to it
+        # hands back a cursor carrying that bound, and the continue has to be
+        # taken, in whatever zone the suite happens to run.
+        latest = search.timeframe(None, "2999-12-31T23:59", None, time.time())[1]
+        check("the latest To a box takes is a bound a cursor may carry",
+              latest <= web.CURSOR_TIME_MAX,
+              "%r > %r" % (latest, web.CURSOR_TIME_MAX))
+        code, answer = post_json("search", {"cursor": {
+            "at": [1004, 5], "shown": 1, "day": None, "lo": 0, "hi": latest}})
+        check("and the continue of a search up to it is taken",
+              code == 200 and answer["rows"] == [4], "%r %r" % (code, answer))
+
+        # A span longer than the clock has run reaches back past 1970, and
+        # is the whole history rather than a time nothing can write down.
+        for name, span in (("longer than the clock has run", 4 * 10 ** 9),
+                           ("too large for a float", 10 ** 400)):
+            code, answer = post_json("search", {"last": span})
+            check("a span %s is every stored flow" % name,
+                  code == 200 and answer["rows"] == [5]
+                  and answer["from"] is None, "%r %r" % (code, answer))
+
+        good = {"at": [1004, 5], "shown": 0, "day": None, "lo": 1001,
+                "hi": 1003}
+
+        def bent(**change):
+            made = dict(good)
+            made.update(change)
+            return made
+
+        not_ours = "that is not a cursor this collector gave"
+        # Counted rather than read off the queue, which the stand-in empties
+        # as fast as anything lands on it, so an empty queue afterwards says
+        # nothing about what went through it.
+        taken_before = len(taken)
+        for name, payload, sentence in (
+            ("a field it does not know", {"extra": 1},
+             "that is not a search this collector takes"),
+            ("a body that is not an object", [1],
+             "that is not a search this collector takes"),
+            ("a source that is not an address", {"src": "not-an-address"},
+             "an address is one IPv4 or IPv6 address"),
+            ("an address given as a number", {"dst": 3221225985},
+             "an address is one IPv4 or IPv6 address"),
+            ("a port that is a bool", {"port": True},
+             "a port is a whole number from 0 to 65535"),
+            ("a port past 65535", {"port": 70000},
+             "a port is a whole number from 0 to 65535"),
+            ("a negative port", {"port": -1},
+             "a port is a whole number from 0 to 65535"),
+            ("a port with a fraction", {"port": 80.5},
+             "a port is a whole number from 0 to 65535"),
+            ("a From that is not a time", {"from": "yesterday"},
+             "a time is written YYYY-MM-DDTHH:MM"),
+            ("a span beside a From",
+             {"from": "2026-12-17T09:00", "last": 3600},
+             "a span and a From or To cannot both be given"),
+            ("a From after its To",
+             {"from": "2026-12-17T10:00", "to": "2026-12-17T09:00"},
+             "From is after To"),
+            ("a span of nothing", {"last": 0},
+             "a span is a whole number of seconds, at least 1"),
+            ("a span that is a bool", {"last": True},
+             "a span is a whole number of seconds, at least 1"),
+            ("a span with a fraction", {"last": 1.5},
+             "a span is a whole number of seconds, at least 1"),
+            ("an order that is neither", {"order": "sideways"},
+             "an order is newest or oldest"),
+            ("a cursor that is a list", {"cursor": [1004, 5]}, not_ours),
+            ("a cursor whose position holds a bool",
+             {"cursor": bent(at=[True, 5])}, not_ours),
+            ("a cursor beside a span", {"cursor": good, "last": 3600}, not_ours),
+            ("a cursor beside a From",
+             {"cursor": good, "from": "2026-12-17T09:00"}, not_ours),
+            ("a cursor missing its day",
+             {"cursor": {k: v for k, v in good.items() if k != "day"}},
+             not_ours),
+            ("a cursor with a field of its own", {"cursor": bent(x=1)},
+             not_ours),
+            ("a time too large for a float", {"cursor": bent(at=[10 ** 400, 5])},
+             not_ours),
+            ("a time past the year 3000", {"cursor": bent(at=[1e18, 5])},
+             not_ours),
+            ("a time before 1970", {"cursor": bent(at=[-1, 5])}, not_ours),
+            ("a time that is not a number",
+             {"cursor": bent(at=[float("nan"), 5])}, not_ours),
+            ("an ingest id SQLite cannot hold",
+             {"cursor": bent(at=[1004, 2 ** 63])}, not_ours),
+            ("an ingest id with a fraction", {"cursor": bent(at=[1004, 1.5])},
+             not_ours),
+            ("a position of three numbers", {"cursor": bent(at=[1004, 5, 6])},
+             not_ours),
+            ("a negative count", {"cursor": bent(shown=-1)}, not_ours),
+            ("a lower bound too large for a float",
+             {"cursor": bent(lo=10 ** 400)}, not_ours),
+            ("a negative upper bound", {"cursor": bent(hi=-5)}, not_ours),
+            ("a day no calendar has", {"cursor": bent(day="2026-13-45")},
+             not_ours),
+            ("a day in words", {"cursor": bent(day="yesterday")}, not_ours),
+            ("a day without its dashes", {"cursor": bent(day="20261217")},
+             not_ours),
+        ):
+            code, answer = post_json("search", payload)
+            check("a search is refused for %s" % name,
+                  code == 400 and answer is not None
+                  and answer.get("error") == sentence,
+                  "%r %r" % (code, answer))
+            check("and the refusal still carries the columns and the zone",
+                  answer is not None and answer.get("columns") == columns
+                  and str(answer.get("zone", "")).startswith("collector time"),
+                  repr(answer))
+        code, headers, _raw = post_raw(searching, "search", {"port": -1})
+        check("a refusal closes the connection",
+              code == 400 and headers["Connection"] == "close",
+              repr(dict(headers)))
+        check("and nothing refused reached the receive loop",
+              len(taken) == taken_before and drained.empty(),
+              repr((len(taken) - taken_before, list(drained.queue))))
+        code, answer = post_json("search", {"port": 443})
+        check("a search after the refusals is answered",
+              code == 200 and answer["rows"] == [2], repr(answer))
+
+        # One search at a time, from any browser.
+        searching.search_slot.acquire()
+        try:
+            code, _headers, raw = post_raw(searching, "search", {})
+        finally:
+            searching.search_slot.release()
+        answer = json.loads(raw.decode("utf-8")) if code == 503 else None
+        check("a second search while one runs is refused",
+              code == 503 and answer is not None and answer.get("error")
+              == "Another search is running. Try again in a moment.",
+              "%r %r" % (code, raw))
+        check("with the columns and the zone, for a page that opened into it",
+              answer is not None and answer.get("columns") == columns
+              and "zone" in answer, repr(answer))
+        code, answer = post_json("search", {})
+        check("and the next search after it is answered",
+              code == 200 and answer["rows"] == [5], repr(answer))
+
+        # Review Focus 4: a store that cannot be read is a failure with a
+        # sentence, never an empty result.
+        missing = os.path.join(search_dir, "missing.sqlite3")
+        searching.store_path = missing
+        try:
+            code, answer = post_json("search", {})
+        finally:
+            searching.store_path = search_path
+        check("a store that is not there is a failure, not no rows",
+              code == 500 and answer is not None
+              and answer.get("error") == "The flow history could not be read."
+              and "rows" not in answer, "%r %r" % (code, answer))
+        check("with the columns and the zone",
+              answer is not None and answer.get("columns") == columns
+              and "zone" in answer, repr(answer))
+        check("and the search made no file where it looked",
+              not os.path.exists(missing))
+        check("and gave its slot back", not searching.search_slot.locked())
+        code, answer = post_json("search", {})
+        check("so the next search is answered",
+              code == 200 and answer["rows"] == [5], repr(answer))
+
+        # A row whose record will not parse is a store that cannot be read,
+        # not a connection dropped with nothing said.
+        damaged = os.path.join(search_dir, "damaged.sqlite3")
+        spoilt = store.FlowStore(damaged, retention_days=7)
+        spoilt.write({"_received": 1000.0, "_timestamp": 1000.0,
+                      "_exporter": "192.0.2.254", "_version": 5,
+                      "src_addr": "192.0.2.9", "dst_addr": "198.51.100.9",
+                      "src_port": 1, "dst_port": 2, "proto": 6})
+        spoilt.close()
+
+        def search_damaged():
+            searching.store_path = damaged
+            try:
+                return post_json("search", {})
+            except (OSError, http.client.HTTPException) as exc:
+                # A connection dropped with nothing said, which is what an
+                # exception escaping the handler looks like from here.
+                return None, repr(exc)
+            finally:
+                searching.store_path = search_path
+
+        # Read whole first, so that the failure below is the record's and
+        # not a file the read-only connection could not open.
+        code, answer = search_damaged()
+        check("the store about to be damaged reads before it is",
+              code == 200 and answer["rows"] == [1], "%r %r" % (code, answer))
+        # Nested past what the parser will follow, which json refuses with a
+        # RecursionError rather than a ValueError. A hundred thousand deep,
+        # far past the depth any interpreter this runs on follows.
+        nested = "[" * 100000 + "]" * 100000
+        for name, spoiling in (("will not parse", "{not json"),
+                               ("parses as something that is not a record",
+                                "[1]"),
+                               ("is nested too deeply to parse", nested)):
+            raw_db = sqlite3.connect(damaged)
+            raw_db.execute("UPDATE flows SET record_json = ?", (spoiling,))
+            raw_db.commit()
+            raw_db.close()
+            code, answer = search_damaged()
+            check("a stored record that %s is a failure too" % name,
+                  code == 500 and answer is not None
+                  and answer.get("error")
+                  == "The flow history could not be read.",
+                  "%r %r" % (code, answer))
+            check("and the slot is free after it",
+                  not searching.search_slot.locked())
+            code, answer = post_json("search", {})
+            check("after which the next search is answered",
+                  code == 200 and answer["rows"] == [5], repr(answer))
+
+        # A receive loop that could not draw what it was handed says so, and
+        # the reader is told the history could not be read rather than shown
+        # an answer that is only a sentence with no rows.
+        failing.append(True)
+        code, answer = post_json("search", {})
+        check("a search the receive loop could not draw is a failure",
+              code == 500 and answer is not None
+              and answer.get("error") == "The flow history could not be read."
+              and "rows" not in answer and "from" not in answer,
+              "%r %r" % (code, answer))
+        check("with the columns and the zone, as every answer has",
+              answer is not None and answer.get("columns") == columns
+              and "zone" in answer, repr(answer))
+        check("and the slot is given back", not searching.search_slot.locked())
+        code, answer = post_json("search", {})
+        check("so the search after it is answered",
+              code == 200 and answer["rows"] == [5], repr(answer))
+
+        # A receive loop that never comes round: a collector on its way down.
+        # The job is marked as given up on, so that a loop arriving late
+        # skips it rather than drawing rows nobody will read.
+        waited = web.SEARCH_WAIT
+        web.SEARCH_WAIT = 0.2
+        try:
+            code, answer = post_json("search", {}, to=silent)
+        finally:
+            web.SEARCH_WAIT = waited
+        check("a search nobody draws is answered in time anyway",
+              code == 503 and answer is not None and answer.get("error")
+              == "The collector did not answer in time.",
+              "%r %r" % (code, answer))
+        try:
+            left = unanswered.get_nowait()
+        except queue.Empty:
+            left = None
+        check("and the job it left behind is marked as given up on",
+              left is not None and left.abandoned.is_set())
+        check("and the slot is free again", not silent.search_slot.locked())
+        # A queue the loop is not draining is refused rather than waited on.
+        while not unanswered.full():
+            unanswered.put_nowait(None)
+        code, answer = post_json("search", {}, to=silent)
+        check("a full hand-over queue is the busy refusal",
+              code == 503 and answer is not None and answer.get("error")
+              == "Another search is running. Try again in a moment.",
+              "%r %r" % (code, answer))
+        check("and gives the slot back too", not silent.search_slot.locked())
+
+        # Reading changes nothing the collector is doing.
+        code, answer = post_json("search", {}, to=watcher_only)
+        check("a display-only collector still answers a search",
+              code == 200 and answer["rows"] == [5], "%r %r" % (code, answer))
+
+        code, answer = post_json("search", {}, origin="http://evil.example.com")
+        check("a foreign origin is refused, as on every control route",
+              code == 403, repr(code))
+
+        search_stream = open_stream(searching)
+        try:
+            frames = read_frames(search_stream, 1)
+            check("a collector with a store greets with a search on offer",
+                  bool(frames) and frames[0][1].get("search") is True,
+                  repr(frames))
+        finally:
+            search_stream.close()
+    finally:
+        drained.put(None, timeout=TIMEOUT)
+        searching.stop(timeout=1.0)
+        silent.stop(timeout=1.0)
+        watcher_only.stop(timeout=1.0)
+        writer.close()
 
     # -- shutting down ----------------------------------------------------
     #
